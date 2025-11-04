@@ -22,6 +22,24 @@ class VOID :isa(OP) {
     }
 }
 
+class LAMBDA :isa(OP) {
+    field $params :param :reader;  # arrayref of param names
+    field $body   :param :reader;  # AST node
+
+    method to_string {
+        sprintf '[LAMBDA(%s) -> %s]' => join(',', @$params), $body->to_string;
+    }
+}
+
+class APPLY :isa(OP) {
+    field $func :param :reader;  # AST node (function expression)
+    field $args :param :reader;  # arrayref of AST nodes
+
+    method to_string {
+        sprintf '[APPLY %s (%s)]' => $func->to_string, join(', ', map { $_->to_string } @$args);
+    }
+}
+
 class UNOP :isa(OP) {
     field $first :param :reader;
 
@@ -119,6 +137,202 @@ class Compiler {
 
 ## -----------------------------------------------------------------------------
 
+class CLOSURE {
+    field $params :param :reader;  # arrayref of param names
+    field $body   :param :reader;  # AST node
+    field $env    :param :reader;  # captured environment
+
+    method to_string {
+        sprintf '[CLOSURE(%s)]' => join(',', @$params);
+    }
+}
+
+## -----------------------------------------------------------------------------
+
+class CEK_VM {
+    field %primitives;  # Built-in operations
+    field $debug = 0;   # Debug flag
+
+    method load_primitives ($prims) {
+        %primitives = %$prims;
+    }
+
+    method run ($expr, $initial_env = {}) {
+        return $self->eval($expr, $initial_env, ['HALT']);
+    }
+
+    # Main eval: (Control, Environment, Kontinuation)
+    method eval ($expr, $env, $k) {
+        say "EVAL: ", (blessed $expr // ref($expr) // 'scalar') if $debug;
+
+        # If expr is already a value (CLOSURE), just apply continuation
+        if (ref($expr) eq 'CLOSURE') {
+            return $self->apply_kont($k, $expr, $env);
+        }
+
+        given (blessed $expr) {
+            when ('TERM') {
+                # Terminal value - check if it's a variable or constant
+                if ($expr->name eq 'ident') {
+                    # Variable lookup
+                    my $var = $expr->value;
+                    die "Unbound variable: $var" unless exists $env->{$var};
+                    return $self->apply_kont($k, $env->{$var}, $env);
+                } else {
+                    # Constant value
+                    return $self->apply_kont($k, $expr->value, $env);
+                }
+            }
+
+            when ('VOID') {
+                return $self->apply_kont($k, undef, $env);
+            }
+
+            when ('LAMBDA') {
+                # Create closure: capture current environment
+                my $closure = CLOSURE->new(
+                    params => $expr->params,
+                    body   => $expr->body,
+                    env    => $env
+                );
+                return $self->apply_kont($k, $closure, $env);
+            }
+
+            when ('APPLY') {
+                # Function application: eval func, then args, then apply
+                my $new_k = ['APPLY_FUNC', $expr->args, $env, $k];
+                return $self->eval($expr->func, $env, $new_k);
+            }
+
+            when ('BINOP') {
+                # Binary operation: eval left first
+                my $new_k = ['BINOP_LEFT', $expr, $env, $k];
+                return $self->eval($expr->first, $env, $new_k);
+            }
+
+            default {
+                die "Unknown expression type: " . (blessed $expr // ref($expr) // 'scalar');
+            }
+        }
+    }
+
+    # Apply continuation
+    method apply_kont ($k, $value, $env) {
+        my $tag = $k->[0];
+        say "KONT: $tag" if $debug;
+
+        given ($tag) {
+            when ('HALT') {
+                return $value;  # We're done!
+            }
+
+            when ('BINOP_LEFT') {
+                # Left side evaluated, now eval right side
+                my (undef, $expr, $saved_env, $rest_k) = @$k;
+                my $new_k = ['BINOP_RIGHT', $expr->name, $value, $saved_env, $rest_k];
+                return $self->eval($expr->other, $saved_env, $new_k);
+            }
+
+            when ('BINOP_RIGHT') {
+                # Both sides evaluated, apply operator
+                my (undef, $op, $left_val, $saved_env, $rest_k) = @$k;
+                my $result = $self->apply_binop($op, $left_val, $value, $saved_env);
+                return $self->apply_kont($rest_k, $result, $env);
+            }
+
+            when ('APPLY_FUNC') {
+                # Function evaluated, now eval arguments
+                my (undef, $arg_exprs, $saved_env, $rest_k) = @$k;
+                if (@$arg_exprs == 0) {
+                    # No arguments, apply immediately
+                    return $self->apply_closure($value, [], $env, $rest_k);
+                } else {
+                    # Eval arguments left-to-right
+                    my $new_k = ['APPLY_ARGS', $value, [], $arg_exprs, $saved_env, $rest_k];
+                    return $self->eval($arg_exprs->[0], $saved_env, $new_k);
+                }
+            }
+
+            when ('APPLY_ARGS') {
+                # Accumulate evaluated arguments
+                my (undef, $func, $evaled_args, $remaining_exprs, $saved_env, $rest_k) = @$k;
+                push @$evaled_args, $value;
+
+                if (@$evaled_args < @$remaining_exprs) {
+                    # More arguments to evaluate
+                    my $next_idx = scalar @$evaled_args;
+                    my $new_k = ['APPLY_ARGS', $func, $evaled_args, $remaining_exprs, $saved_env, $rest_k];
+                    return $self->eval($remaining_exprs->[$next_idx], $saved_env, $new_k);
+                } else {
+                    # All arguments evaluated, apply function
+                    return $self->apply_closure($func, $evaled_args, $env, $rest_k);
+                }
+            }
+
+            default {
+                die "Unknown continuation: $tag";
+            }
+        }
+    }
+
+    # Apply a binary operator
+    method apply_binop ($op, $left, $right, $env) {
+        # Check if it's a primitive operation
+        if (exists $primitives{$op}) {
+            return $primitives{$op}->($left, $right);
+        }
+
+        # Handle special operators
+        given ($op) {
+            when (';') {
+                # Sequence: discard left, return right
+                return $right;
+            }
+            when (',') {
+                # List cons: create pair/list
+                return [$left, $right];
+            }
+            when (':') {
+                # Pair construction
+                return { left => $left, right => $right };
+            }
+            when ('.') {
+                # Member access (simplified - left should be a hash)
+                if (ref($left) eq 'HASH') {
+                    return $left->{$right};
+                }
+                die "Member access on non-object";
+            }
+            default {
+                die "Unknown binary operator: $op";
+            }
+        }
+    }
+
+    # Apply a closure (user-defined function)
+    method apply_closure ($func, $arg_vals, $env, $k) {
+        if (ref($func) eq 'CLOSURE') {
+            # Create new environment extending closure's captured environment
+            my $new_env = { %{$func->env} };  # Copy closure environment
+
+            # Bind parameters to argument values
+            my $params = $func->params;
+            die "Arity mismatch" unless @$params == @$arg_vals;
+
+            for my $i (0 .. $#$params) {
+                $new_env->{$params->[$i]} = $arg_vals->[$i];
+            }
+
+            # Evaluate body in new environment
+            return $self->eval($func->body, $new_env, $k);
+        } else {
+            die "Cannot apply non-function: " . (ref($func) || $func);
+        }
+    }
+}
+
+## -----------------------------------------------------------------------------
+
 class DEBUGGER {
     sub render ($class, $op, $depth=0) {
         my $indent = $depth ? (' ' x ($depth * 2)) : '';
@@ -128,6 +342,19 @@ class DEBUGGER {
             }
             when ('VOID') {
                 say "${indent}VOID:", $op->to_string;
+            }
+            when ('LAMBDA') {
+                say "${indent}LAMBDA:", join(',', $op->params->@*);
+                $class->render($op->body, $depth + 1);
+            }
+            when ('APPLY') {
+                say "${indent}APPLY:";
+                say "${indent}  func:";
+                $class->render($op->func, $depth + 2);
+                say "${indent}  args:";
+                for my $arg ($op->args->@*) {
+                    $class->render($arg, $depth + 2);
+                }
             }
             when ('UNOP') {
                 say "${indent}UNOP:", $op->name;
@@ -200,10 +427,19 @@ class Parser {
         my $bp = $precedence->{$op};
         die "Unknown operator: $op" unless defined $bp;
 
-        # Right-associative operators: **
+        # Special handling for lambda operator
+        if ($op eq '->') {
+            # Parse body (right-associative for currying)
+            my $body = $self->parse_expr($bp - 1);
+
+            # Build curried lambdas from parameters
+            return $self->build_curried_lambda($left, $body);
+        }
+
+        # Right-associative operators: **, ->
         # For right-associative: pass $bp - 1 (same precedence continues)
         # For left-associative: pass $bp (same precedence stops)
-        my $is_right_assoc = ($op eq '**');
+        my $is_right_assoc = ($op eq '**' || $op eq '->');
         my $right = $self->parse_expr($is_right_assoc ? $bp - 1 : $bp);
 
         return BINOP->new(
@@ -211,6 +447,66 @@ class Parser {
             first => $left,
             other => $right
         );
+    }
+
+    # Build curried lambda from parameter(s) and body
+    # x -> body          => LAMBDA(x, body)
+    # x, y -> body       => LAMBDA(x, LAMBDA(y, body))
+    # x, y, z -> body    => LAMBDA(x, LAMBDA(y, LAMBDA(z, body)))
+    method build_curried_lambda ($left, $body) {
+        # Single parameter: x -> body
+        if (blessed($left) eq 'TERM' && $left->name eq 'ident') {
+            return LAMBDA->new(
+                name   => 'lambda',
+                params => [$left->value],
+                body   => $body
+            );
+        }
+
+        # Multiple parameters: x, y -> body
+        # Auto-curry to: x -> (y -> body)
+        if (blessed($left) eq 'BINOP' && $left->name eq ',') {
+            # Flatten comma list to get all params
+            my @params = $self->flatten_params($left);
+
+            # Build nested lambdas from right to left
+            my $result = $body;
+            for my $param (reverse @params) {
+                $result = LAMBDA->new(
+                    name   => 'lambda',
+                    params => [$param],
+                    body   => $result
+                );
+            }
+            return $result;
+        }
+
+        die "Invalid lambda parameter: " . $left->to_string;
+    }
+
+    # Flatten comma-separated identifiers into array
+    method flatten_params ($expr) {
+        my @params;
+
+        # Recursively flatten nested commas (comma is left-associative)
+        while (blessed($expr) eq 'BINOP' && $expr->name eq ',') {
+            # Get rightmost element
+            if (blessed($expr->other) eq 'TERM' && $expr->other->name eq 'ident') {
+                unshift @params, $expr->other->value;
+            } else {
+                die "Invalid parameter in comma list: " . $expr->other->to_string;
+            }
+            $expr = $expr->first;
+        }
+
+        # Handle leftmost element
+        if (blessed($expr) eq 'TERM' && $expr->name eq 'ident') {
+            unshift @params, $expr->value;
+        } else {
+            die "Invalid parameter in comma list: " . $expr->to_string;
+        }
+
+        return @params;
     }
 
     # Helper methods
@@ -298,7 +594,10 @@ say '=' x 80;
 
 # Define operator precedence (higher number = tighter binding)
 my $precedence = {
-    # Sequencing - absolutely lowest
+    # Lambda - absolutely lowest precedence
+    '->'  => 0.1,    # lambda: x -> body (right-associative)
+
+    # Sequencing
     ';'   => 0.5,    # sequence: evaluate left, then right
 
     # List construction
@@ -474,59 +773,244 @@ my $test8 = Parser->new(
 say $test8->to_string;
 DEBUGGER->render($test8);
 
+say '=' x 80;
+say 'CEK MACHINE EXAMPLES';
+say '=' x 80;
+
+# Setup CEK VM with primitives
+my $cek = CEK_VM->new;
+$cek->load_primitives({
+    '+' => sub ($a, $b) { $a + $b },
+    '-' => sub ($a, $b) { $a - $b },
+    '*' => sub ($a, $b) { $a * $b },
+    '/' => sub ($a, $b) { $a / $b },
+    '==' => sub ($a, $b) { $a == $b ? 1 : 0 },
+    '>' => sub ($a, $b) { $a > $b ? 1 : 0 },
+    '<' => sub ($a, $b) { $a < $b ? 1 : 0 },
+});
+
+# CEK Test 1: Simple arithmetic (same as original test)
+say "\nCEK Test 1: Arithmetic (10 + 4 - 1 * 2)";
+say '-' x 80;
+my $cek_test1 = Parser->new(
+    tokens => [10, '+', 4, '-', 1, '*', 2],
+    precedence => $precedence
+)->parse();
+say "AST:";
+DEBUGGER->render($cek_test1);
+my $result1 = $cek->run($cek_test1);
+say "CEK Result: $result1";
+say "Expected: 12";
+
+# CEK Test 2: Lambda and closure
+say "\nCEK Test 2: Lambda and Closure";
+say '-' x 80;
+# Parse: (x -> x + 10)
+my $lambda2 = Parser->new(
+    tokens => ['x', '->', 'x', '+', 10],
+    precedence => $precedence
+)->parse();
+# Apply it to 5
+my $cek_test2 = APPLY->new(
+    name => 'apply',
+    func => $lambda2,
+    args => [TERM->new(name => 'const', value => 5)]
+);
+say "AST: (x -> x + 10)(5)";
+DEBUGGER->render($cek_test2);
+my $result2 = $cek->run($cek_test2);
+say "CEK Result: $result2";
+say "Expected: 15";
+
+# CEK Test 3: Closure capturing environment
+say "\nCEK Test 3: Closure Capturing Environment";
+say '-' x 80;
+# Parse: x -> x + y
+my $lambda3 = Parser->new(
+    tokens => ['x', '->', 'x', '+', 'y'],
+    precedence => $precedence
+)->parse();
+# Apply to 5 with y=100 in environment
+my $cek_test3 = APPLY->new(
+    name => 'apply',
+    func => $lambda3,
+    args => [TERM->new(name => 'const', value => 5)]
+);
+say "AST: (x -> x + y)(5) with y=100 in environment";
+DEBUGGER->render($cek_test3);
+my $result3 = $cek->run($cek_test3, { y => 100 });
+say "CEK Result: $result3";
+say "Expected: 105";
+
+# CEK Test 4: Higher-order function
+say "\nCEK Test 4: Higher-Order Function";
+say '-' x 80;
+# Parse outer: f -> f(10)  [Note: can't parse f(10) yet, so build manually]
+# Parse inner: x -> x * 2
+my $inner_lambda = Parser->new(
+    tokens => ['x', '->', 'x', '*', 2],
+    precedence => $precedence
+)->parse();
+
+# Outer lambda: f -> f(10) - built manually since we don't have call syntax yet
+my $outer_lambda = LAMBDA->new(
+    name => 'lambda',
+    params => ['f'],
+    body => APPLY->new(
+        name => 'apply',
+        func => TERM->new(name => 'ident', value => 'f'),
+        args => [TERM->new(name => 'const', value => 10)]
+    )
+);
+
+my $cek_test4 = APPLY->new(
+    name => 'apply',
+    func => $outer_lambda,
+    args => [$inner_lambda]
+);
+say "AST: (f -> f(10))(x -> x * 2)";
+DEBUGGER->render($cek_test4);
+my $result4 = $cek->run($cek_test4);
+say "CEK Result: $result4";
+say "Expected: 20";
+
+# CEK Test 5: Sequencing operator
+say "\nCEK Test 5: Sequencing (1 ; 2 ; 3)";
+say '-' x 80;
+my $cek_test5 = Parser->new(
+    tokens => [1, ';', 2, ';', 3],
+    precedence => $precedence
+)->parse();
+say "AST:";
+DEBUGGER->render($cek_test5);
+my $result5 = $cek->run($cek_test5);
+say "CEK Result: $result5";
+say "Expected: 3 (last value)";
+
+# CEK Test 6: Pair construction
+say "\nCEK Test 6: Pair Construction (a : 10)";
+say '-' x 80;
+my $cek_test6 = BINOP->new(
+    name => ':',
+    first => TERM->new(name => 'const', value => 'a'),
+    other => TERM->new(name => 'const', value => 10)
+);
+say "AST:";
+DEBUGGER->render($cek_test6);
+my $result6 = $cek->run($cek_test6);
+use Data::Dumper;
+say "CEK Result: ", Dumper($result6);
+say "Expected: hash with left='a', right=10";
+
+# CEK Test 7: Lambda arrow syntax tests
+say "\nCEK Test 7: Lambda Arrow Syntax";
+say '-' x 80;
+
+# 7a: Simple lambda
+say "7a: Simple lambda (x -> x + 1)";
+my $test7a = Parser->new(
+    tokens => ['x', '->', 'x', '+', 1],
+    precedence => $precedence
+)->parse();
+DEBUGGER->render($test7a);
+
+# 7b: Multi-parameter lambda auto-curries
+say "\n7b: Multi-parameter lambda (x, y -> x + y) - AUTO-CURRIED";
+my $test7b = Parser->new(
+    tokens => ['x', ',', 'y', '->', 'x', '+', 'y'],
+    precedence => $precedence
+)->parse();
+say "Parses as nested lambdas:";
+DEBUGGER->render($test7b);
+say "This is equivalent to: x -> y -> x + y";
+
+# Apply curried version: first to 3, then to 4
+my $apply7b_1 = APPLY->new(
+    name => 'apply',
+    func => $test7b,
+    args => [TERM->new(name => 'const', value => 3)]
+);
+my $partial7b = $cek->run($apply7b_1);
+say "After applying to 3, we get a closure";
+
+my $apply7b_2 = APPLY->new(
+    name => 'apply',
+    func => $partial7b,
+    args => [TERM->new(name => 'const', value => 4)]
+);
+my $result7b = $cek->run($apply7b_2);
+say "Then applying to 4 gives: $result7b";
+say "Expected: 7";
+
+# 7c: Curried lambda (right-associative)
+say "\n7c: Curried lambda (x -> y -> x + y)";
+my $test7c = Parser->new(
+    tokens => ['x', '->', 'y', '->', 'x', '+', 'y'],
+    precedence => $precedence
+)->parse();
+DEBUGGER->render($test7c);
+say "This should parse as: x -> (y -> x + y) [curried]";
+
+# Apply curried function: first apply to 10, get back a function
+my $apply7c_1 = APPLY->new(
+    name => 'apply',
+    func => $test7c,
+    args => [TERM->new(name => 'const', value => 10)]
+);
+my $partial_fn = $cek->run($apply7c_1);
+say "After applying to 10, we get a closure";
+
+# Then apply the result to 5
+my $apply7c_2 = APPLY->new(
+    name => 'apply',
+    func => $partial_fn,
+    args => [TERM->new(name => 'const', value => 5)]
+);
+my $result7c = $cek->run($apply7c_2);
+say "Then applying to 5 gives: $result7c";
+say "Expected: 15";
+
+# 7d: Equivalence test - comma syntax vs explicit currying
+say "\n7d: Equivalence: (x, y -> x + y) === (x -> y -> x + y)";
+my $comma_syntax = Parser->new(
+    tokens => ['x', ',', 'y', '->', 'x', '+', 'y'],
+    precedence => $precedence
+)->parse();
+
+my $explicit_curry = Parser->new(
+    tokens => ['x', '->', 'y', '->', 'x', '+', 'y'],
+    precedence => $precedence
+)->parse();
+
+say "Comma syntax AST:";
+DEBUGGER->render($comma_syntax);
+say "\nExplicit curry AST:";
+DEBUGGER->render($explicit_curry);
+say "\nBoth produce identical nested lambda structure!";
+
+# 7e: Three parameter currying
+say "\n7e: Three parameters (x, y, z -> x + y + z)";
+my $test7e = Parser->new(
+    tokens => ['x', ',', 'y', ',', 'z', '->', 'x', '+', 'y', '+', 'z'],
+    precedence => $precedence
+)->parse();
+say "Parses as triply-nested lambdas:";
+DEBUGGER->render($test7e);
+
+# Apply it step by step
+my $step1 = APPLY->new(name => 'apply', func => $test7e,
+    args => [TERM->new(name => 'const', value => 10)]);
+my $after1 = $cek->run($step1);
+
+my $step2 = APPLY->new(name => 'apply', func => $after1,
+    args => [TERM->new(name => 'const', value => 20)]);
+my $after2 = $cek->run($step2);
+
+my $step3 = APPLY->new(name => 'apply', func => $after2,
+    args => [TERM->new(name => 'const', value => 30)]);
+my $result7e = $cek->run($step3);
+
+say "Applying to 10, then 20, then 30: $result7e";
+say "Expected: 60";
+
 __END__
-
-> perl -I lib t/000-load.t
-
-prints the following output:
-```
-================================================================================
-(10 + ((4 - 1) * 2))
-================================================================================
-AST -> String:
---------------------------------------------------------------------------------
-[BINNOP(+) -> [VAL(const):10] [BINNOP(*) -> [BINNOP(-) -> [VAL(const):4] [VAL(const):1]] [VAL(const):2]]]
---------------------------------------------------------------------------------
-AST -> OPTREE
---------------------------------------------------------------------------------
-BINOP:+
-  TERM:[VAL(const):10]
-  BINOP:*
-    BINOP:-
-      TERM:[VAL(const):4]
-      TERM:[VAL(const):1]
-    TERM:[VAL(const):2]
---------------------------------------------------------------------------------
-COMPILED OPERATIONS QUEUE:
---------------------------------------------------------------------------------
-001: CONST[   10 ]
-002: CONST[    4 ]
-003: CONST[    1 ]
-004: APPLY[    - ]
-005: CONST[    2 ]
-006: APPLY[    * ]
-007: APPLY[    + ]
---------------------------------------------------------------------------------
-VM RUN:
---------------------------------------------------------------------------------
-(10 + ((4 - 1) * 2)) == ??
-Perl said = 16
-<VM> said = 16
-```
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
