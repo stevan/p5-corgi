@@ -2,6 +2,7 @@
 use v5.40;
 use experimental qw[ class switch ];
 
+## -----------------------------------------------------------------------------
 
 class OP {
     field $name :param :reader;
@@ -30,6 +31,8 @@ class BINOP :isa(UNOP) {
         sprintf '[BINNOP(%s) -> %s %s]' => $self->name, $self->first->to_string, $other->to_string;
     }
 }
+
+## -----------------------------------------------------------------------------
 
 class Optree {
     field $root  :param :reader;
@@ -70,6 +73,8 @@ class Optree {
         }
     }
 }
+
+## -----------------------------------------------------------------------------
 
 my $ten  = TERM->new(name => 'const', value => 10);
 my $one  = TERM->new(name => 'const', value => 1);
