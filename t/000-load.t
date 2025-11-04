@@ -22,12 +22,11 @@ class VOID :isa(OP) {
     }
 }
 
-class LAMBDA :isa(OP) {
-    field $params :param :reader;  # arrayref of param names
-    field $body   :param :reader;  # AST node
+class BIND :isa(OP) {
+    field $ident :param :reader;  # identifier being bound
 
     method to_string {
-        sprintf '[LAMBDA(%s) -> %s]' => join(',', @$params), $body->to_string;
+        sprintf '[BIND:%s]' => $ident;
     }
 }
 
@@ -138,12 +137,12 @@ class Compiler {
 ## -----------------------------------------------------------------------------
 
 class CLOSURE {
-    field $params :param :reader;  # arrayref of param names
-    field $body   :param :reader;  # AST node
-    field $env    :param :reader;  # captured environment
+    field $param :param :reader;   # single param name (string)
+    field $body  :param :reader;   # AST node
+    field $env   :param :reader;   # captured environment
 
     method to_string {
-        sprintf '[CLOSURE(%s)]' => join(',', @$params);
+        sprintf '[CLOSURE(%s)]' => $param;
     }
 }
 
@@ -188,16 +187,6 @@ class CEK_VM {
                 return $self->apply_kont($k, undef, $env);
             }
 
-            when ('LAMBDA') {
-                # Create closure: capture current environment
-                my $closure = CLOSURE->new(
-                    params => $expr->params,
-                    body   => $expr->body,
-                    env    => $env
-                );
-                return $self->apply_kont($k, $closure, $env);
-            }
-
             when ('APPLY') {
                 # Function application: eval func, then args, then apply
                 my $new_k = ['APPLY_FUNC', $expr->args, $env, $k];
@@ -205,7 +194,21 @@ class CEK_VM {
             }
 
             when ('BINOP') {
-                # Binary operation: eval left first
+                # Special case: -> creates a closure (lambda)
+                if ($expr->name eq '->') {
+                    # Left side must be a BIND node
+                    die "Lambda parameter must be BIND, got: " . (blessed($expr->first) // 'undef')
+                        unless blessed($expr->first) eq 'BIND';
+
+                    my $closure = CLOSURE->new(
+                        param => $expr->first->ident,
+                        body  => $expr->other,
+                        env   => $env
+                    );
+                    return $self->apply_kont($k, $closure, $env);
+                }
+
+                # Regular binary operation: eval left first
                 my $new_k = ['BINOP_LEFT', $expr, $env, $k];
                 return $self->eval($expr->first, $env, $new_k);
             }
@@ -312,16 +315,15 @@ class CEK_VM {
     # Apply a closure (user-defined function)
     method apply_closure ($func, $arg_vals, $env, $k) {
         if (ref($func) eq 'CLOSURE') {
+            # Single parameter only (curried)
+            die "Arity mismatch: expected 1 arg, got " . scalar(@$arg_vals)
+                unless @$arg_vals == 1;
+
             # Create new environment extending closure's captured environment
             my $new_env = { %{$func->env} };  # Copy closure environment
 
-            # Bind parameters to argument values
-            my $params = $func->params;
-            die "Arity mismatch" unless @$params == @$arg_vals;
-
-            for my $i (0 .. $#$params) {
-                $new_env->{$params->[$i]} = $arg_vals->[$i];
-            }
+            # Bind single parameter to argument value
+            $new_env->{$func->param} = $arg_vals->[0];
 
             # Evaluate body in new environment
             return $self->eval($func->body, $new_env, $k);
@@ -343,9 +345,8 @@ class DEBUGGER {
             when ('VOID') {
                 say "${indent}VOID:", $op->to_string;
             }
-            when ('LAMBDA') {
-                say "${indent}LAMBDA:", join(',', $op->params->@*);
-                $class->render($op->body, $depth + 1);
+            when ('BIND') {
+                say "${indent}BIND:", $op->to_string;
             }
             when ('APPLY') {
                 say "${indent}APPLY:";
@@ -450,16 +451,16 @@ class Parser {
     }
 
     # Build curried lambda from parameter(s) and body
-    # x -> body          => LAMBDA(x, body)
-    # x, y -> body       => LAMBDA(x, LAMBDA(y, body))
-    # x, y, z -> body    => LAMBDA(x, LAMBDA(y, LAMBDA(z, body)))
+    # x -> body          => BINOP('->', BIND(x), body)
+    # x, y -> body       => BINOP('->', BIND(x), BINOP('->', BIND(y), body))
+    # x, y, z -> body    => BINOP('->', BIND(x), BINOP('->', BIND(y), BINOP('->', BIND(z), body)))
     method build_curried_lambda ($left, $body) {
         # Single parameter: x -> body
         if (blessed($left) eq 'TERM' && $left->name eq 'ident') {
-            return LAMBDA->new(
-                name   => 'lambda',
-                params => [$left->value],
-                body   => $body
+            return BINOP->new(
+                name  => '->',
+                first => BIND->new(name => 'bind', ident => $left->value),
+                other => $body
             );
         }
 
@@ -469,13 +470,13 @@ class Parser {
             # Flatten comma list to get all params
             my @params = $self->flatten_params($left);
 
-            # Build nested lambdas from right to left
+            # Build nested BINOP('->', BIND, ...) from right to left
             my $result = $body;
             for my $param (reverse @params) {
-                $result = LAMBDA->new(
-                    name   => 'lambda',
-                    params => [$param],
-                    body   => $result
+                $result = BINOP->new(
+                    name  => '->',
+                    first => BIND->new(name => 'bind', ident => $param),
+                    other => $result
                 );
             }
             return $result;
@@ -853,10 +854,10 @@ my $inner_lambda = Parser->new(
 )->parse();
 
 # Outer lambda: f -> f(10) - built manually since we don't have call syntax yet
-my $outer_lambda = LAMBDA->new(
-    name => 'lambda',
-    params => ['f'],
-    body => APPLY->new(
+my $outer_lambda = BINOP->new(
+    name => '->',
+    first => BIND->new(name => 'bind', ident => 'f'),
+    other => APPLY->new(
         name => 'apply',
         func => TERM->new(name => 'ident', value => 'f'),
         args => [TERM->new(name => 'const', value => 10)]
