@@ -16,6 +16,12 @@ class TERM :isa(OP) {
     }
 }
 
+class VOID :isa(OP) {
+    method to_string {
+        '[VOID]'
+    }
+}
+
 class UNOP :isa(OP) {
     field $first :param :reader;
 
@@ -95,6 +101,9 @@ class Compiler {
             when ('TERM') {
                 push @$q => BYTECODE->new( seqn => ++$seqn, op => 'CONST', data => $op->value );
             }
+            when ('VOID') {
+                push @$q => BYTECODE->new( seqn => ++$seqn, op => 'CONST', data => undef );
+            }
             when ('UNOP') {
                 $self->assemble($op->first, $q);
                 push @$q => BYTECODE->new( seqn => ++$seqn, op => 'APPLY', data => $op->name );
@@ -116,6 +125,9 @@ class DEBUGGER {
         given (blessed $op) {
             when ('TERM') {
                 say "${indent}TERM:", $op->to_string;
+            }
+            when ('VOID') {
+                say "${indent}VOID:", $op->to_string;
             }
             when ('UNOP') {
                 say "${indent}UNOP:", $op->name;
@@ -167,6 +179,16 @@ class Parser {
             return TERM->new(name => 'const', value => $token);
         }
 
+        # Handle VOID/HALT token
+        if ($token eq 'VOID' || $token eq 'HALT') {
+            return VOID->new(name => 'void');
+        }
+
+        # Handle identifiers (for property access, variables, etc)
+        if ($self->is_identifier($token)) {
+            return TERM->new(name => 'ident', value => $token);
+        }
+
         # Could add prefix operators here (e.g., unary -)
         die "Unexpected token at position " . ($pos - 1) . ": $token";
     }
@@ -178,9 +200,11 @@ class Parser {
         my $bp = $precedence->{$op};
         die "Unknown operator: $op" unless defined $bp;
 
-        # For left-associative: pass $bp (same precedence stops)
+        # Right-associative operators: **
         # For right-associative: pass $bp - 1 (same precedence continues)
-        my $right = $self->parse_expr($bp);  # left-associative
+        # For left-associative: pass $bp (same precedence stops)
+        my $is_right_assoc = ($op eq '**');
+        my $right = $self->parse_expr($is_right_assoc ? $bp - 1 : $bp);
 
         return BINOP->new(
             name  => $op,
@@ -199,6 +223,7 @@ class Parser {
         return $precedence->{$token} // 0;
     }
     method is_number ($token) { $token =~ /^-?\d+$/ }
+    method is_identifier ($token) { $token =~ /^[a-zA-Z_][a-zA-Z0-9_]*$/ }
 }
 
 ## -----------------------------------------------------------------------------
@@ -273,10 +298,45 @@ say '=' x 80;
 
 # Define operator precedence (higher number = tighter binding)
 my $precedence = {
-    '+' => 10,
-    '-' => 10,
-    '*' => 20,
-    '/' => 20,
+    # Sequencing - absolutely lowest
+    ';'   => 0.5,    # sequence: evaluate left, then right
+
+    # List construction
+    ','   => 1,      # CONS for lists
+
+    # Pair construction
+    ':'   => 5,      # pair/tuple: key:value
+
+    # Logical OR
+    '||'  => 10,     # logical or
+
+    # Logical AND
+    '&&'  => 20,     # logical and
+
+    # Equality comparison
+    '=='  => 30,     # equal
+    '!='  => 30,     # not equal
+
+    # Relational comparison
+    '<'   => 40,     # less than
+    '>'   => 40,     # greater than
+    '<='  => 40,     # less than or equal
+    '>='  => 40,     # greater than or equal
+
+    # Addition/Subtraction
+    '+'   => 50,     # addition
+    '-'   => 50,     # subtraction
+
+    # Multiplication/Division/Modulo
+    '*'   => 60,     # multiplication
+    '/'   => 60,     # division
+    '%'   => 60,     # modulo
+
+    # Exponentiation (right-associative)
+    '**'  => 70,     # power
+
+    # Member access - highest precedence
+    '.'   => 80,     # property/method access
 };
 
 # Token array to parse
@@ -328,6 +388,91 @@ $vm2->load($unit2, +{
 say "10 + 4 - 1 * 2 == ??";
 say "Perl said = " . (10 + 4 - 1 * 2);
 say "<VM> said = ", join ', ' => $vm2->run->@*;
+
+say '=' x 80;
+say 'COMPREHENSIVE OPERATOR TESTS';
+say '=' x 80;
+
+# Test 1: Semicolon sequencing with HALT
+say "\nTest 1: Semicolon sequencing (1 ; 2 ; 3 ; HALT)";
+say '-' x 80;
+my $test1 = Parser->new(
+    tokens => [1, ';', 2, ';', 3, ';', 'HALT'],
+    precedence => $precedence
+)->parse();
+say $test1->to_string;
+DEBUGGER->render($test1);
+
+# Test 2: Comma for lists
+say "\nTest 2: Comma lists (1 , 2 , 3)";
+say '-' x 80;
+my $test2 = Parser->new(
+    tokens => [1, ',', 2, ',', 3],
+    precedence => $precedence
+)->parse();
+say $test2->to_string;
+DEBUGGER->render($test2);
+
+# Test 3: Colon for pairs
+say "\nTest 3: Pair construction with colon (x : 10)";
+say '-' x 80;
+my $test3 = Parser->new(
+    tokens => ['x', ':', 10],
+    precedence => $precedence
+)->parse();
+say $test3->to_string;
+DEBUGGER->render($test3);
+
+# Test 4: Mixed colon and comma (a:1 , b:2)
+say "\nTest 4: Pairs in list (a : 1 , b : 2)";
+say '-' x 80;
+my $test4 = Parser->new(
+    tokens => ['a', ':', 1, ',', 'b', ':', 2],
+    precedence => $precedence
+)->parse();
+say $test4->to_string;
+DEBUGGER->render($test4);
+
+# Test 5: Exponentiation right-associativity (2 ** 3 ** 2)
+say "\nTest 5: Right-associative exponentiation (2 ** 3 ** 2)";
+say '-' x 80;
+my $test5 = Parser->new(
+    tokens => [2, '**', 3, '**', 2],
+    precedence => $precedence
+)->parse();
+say $test5->to_string;
+say "Should parse as: 2 ** (3 ** 2) = 2 ** 9 = 512";
+DEBUGGER->render($test5);
+
+# Test 6: Dot operator for member access (obj.prop.method)
+say "\nTest 6: Member access (obj . prop . method)";
+say '-' x 80;
+my $test6 = Parser->new(
+    tokens => ['obj', '.', 'prop', '.', 'method'],
+    precedence => $precedence
+)->parse();
+say $test6->to_string;
+DEBUGGER->render($test6);
+
+# Test 7: Logical operators (x == 1 && y > 2 || z < 3)
+say "\nTest 7: Logical operators (x == 1 && y > 2 || z < 3)";
+say '-' x 80;
+my $test7 = Parser->new(
+    tokens => ['x', '==', 1, '&&', 'y', '>', 2, '||', 'z', '<', 3],
+    precedence => $precedence
+)->parse();
+say $test7->to_string;
+DEBUGGER->render($test7);
+
+# Test 8: Complex expression mixing everything
+say "\nTest 8: Complex expression (obj.x + 1 : obj.y * 2 , a ; b)";
+say '-' x 80;
+my $test8 = Parser->new(
+    tokens => ['obj', '.', 'x', '+', 1, ':', 'obj', '.', 'y', '*', 2, ',', 'a', ';', 'b'],
+    precedence => $precedence
+)->parse();
+say $test8->to_string;
+DEBUGGER->render($test8);
 
 __END__
 
