@@ -5,33 +5,15 @@ use experimental qw[ class ];
 use lib 'lib';
 use Corgi::AST;
 use Corgi::Parser;
+use Corgi::Parser::Precedence qw( $PRECEDENCE );
 use Corgi::Machine;
+use Corgi::Machine::Primitives qw( $PRIMITIVES );
 use Corgi::Closure;
 use Corgi::Util;
 
-# Precedence table
-my $precedence = {
-    '->' => 0.1, ';' => 0.5, ',' => 1, ':' => 5,
-    '||' => 10, '&&' => 20,
-    '==' => 30, '!=' => 30,
-    '<' => 40, '>' => 40, '<=' => 40, '>=' => 40,
-    '+' => 50, '-' => 50,
-    '*' => 60, '/' => 60, '%' => 60,
-    '**' => 70,
-    '.' => 80,
-};
-
 # Setup Machine with primitives
 my $machine = Corgi::Machine->new;
-$machine->load_primitives({
-    '+' => sub ($a, $b) { $a + $b },
-    '-' => sub ($a, $b) { $a - $b },
-    '*' => sub ($a, $b) { $a * $b },
-    '/' => sub ($a, $b) { $a / $b },
-    '==' => sub ($a, $b) { $a == $b ? 1 : 0 },
-    '>' => sub ($a, $b) { $a > $b ? 1 : 0 },
-    '<' => sub ($a, $b) { $a < $b ? 1 : 0 },
-});
+$machine->load_primitives($PRIMITIVES);
 
 say '=' x 80;
 say 'MACHINE (CEK) TESTS';
@@ -42,7 +24,7 @@ say "\nTest 1: Arithmetic (10 + 4 - 1 * 2)";
 say '-' x 80;
 my $expr1 = Corgi::Parser->new(
     tokens => [10, '+', 4, '-', 1, '*', 2],
-    precedence => $precedence
+    precedence => $PRECEDENCE
 )->parse();
 my $result1 = $machine->run($expr1);
 say "Result: $result1";
@@ -54,7 +36,7 @@ say "\nTest 2: Lambda (x -> x + 10)(5)";
 say '-' x 80;
 my $lambda2 = Corgi::Parser->new(
     tokens => ['x', '->', 'x', '+', 10],
-    precedence => $precedence
+    precedence => $PRECEDENCE
 )->parse();
 my $apply2 = Corgi::AST::Apply->new(
     name => 'apply',
@@ -71,7 +53,7 @@ say "\nTest 3: Closure (x -> x + y)(5) with y=100";
 say '-' x 80;
 my $lambda3 = Corgi::Parser->new(
     tokens => ['x', '->', 'x', '+', 'y'],
-    precedence => $precedence
+    precedence => $PRECEDENCE
 )->parse();
 my $apply3 = Corgi::AST::Apply->new(
     name => 'apply',
@@ -88,7 +70,7 @@ say "\nTest 4: Curried (x, y -> x + y)(3)(4)";
 say '-' x 80;
 my $curried = Corgi::Parser->new(
     tokens => ['x', ',', 'y', '->', 'x', '+', 'y'],
-    precedence => $precedence
+    precedence => $PRECEDENCE
 )->parse();
 
 my $step1 = Corgi::AST::Apply->new(
@@ -113,7 +95,7 @@ say "\nTest 5: Sequencing (1 ; 2 ; 3)";
 say '-' x 80;
 my $seq = Corgi::Parser->new(
     tokens => [1, ';', 2, ';', 3],
-    precedence => $precedence
+    precedence => $PRECEDENCE
 )->parse();
 my $result5 = $machine->run($seq);
 say "Result: $result5";

@@ -21,17 +21,27 @@ Successfully refactored from a monolithic test file into a clean modular structu
    - Auto-currying for lambdas
    - Converts `x, y -> body` to nested `x -> (y -> body)`
 
-3. **Machine.pm** - CEK abstract machine
+3. **Parser/Precedence.pm** - Operator precedence table
+   - Exported `$PRECEDENCE` hash
+   - Single source of truth for operator precedence
+   - Used by Parser and tests
+
+4. **Machine.pm** - CEK abstract machine
    - Control-Environment-Kontinuation evaluation
    - First-class closures
    - Tail-call friendly architecture
 
-4. **Closure.pm** - Closure representation
+5. **Machine/Primitives.pm** - Primitive operations
+   - Exported `$PRIMITIVES` hash
+   - All arithmetic, comparison, and logical operators
+   - Used by Machine and tests
+
+6. **Closure.pm** - Closure representation
    - Single parameter (curried)
    - Captured environment
    - Body AST
 
-5. **Util.pm** - Utilities
+7. **Util.pm** - Utilities
    - `Corgi::Util::Debugger` - AST visualization
 
 ## Key Design Decisions
@@ -89,24 +99,39 @@ Successfully refactored from a monolithic test file into a clean modular structu
 - Currying with partial application
 - Sequencing semantics
 
+## Primitive Operations
+
+All primitive operations are defined in `Machine/Primitives.pm`:
+
+**Arithmetic:** `+`, `-`, `*`, `/`, `%`, `**`
+**Comparison:** `==`, `!=`, `<`, `>`, `<=`, `>=`
+**Logical:** `&&`, `||` (note: evaluated eagerly in CEK)
+
+**Special operators** (handled in Machine.pm):
+- `->` : Creates closures
+- `;`  : Sequencing (discard left, return right)
+- `,`  : List construction (returns arrayref)
+- `:`  : Pair construction (returns hashref)
+- `.`  : Member access (requires object/hash)
+
 ## Example Usage
 
 ```perl
 use Corgi::AST;
 use Corgi::Parser;
+use Corgi::Parser::Precedence qw( $PRECEDENCE );
 use Corgi::Machine;
+use Corgi::Machine::Primitives qw( $PRIMITIVES );
 
 my $parser = Corgi::Parser->new(
     tokens => ['x', '->', 'x', '+', 1],
-    precedence => $precedence
+    precedence => $PRECEDENCE
 );
 
 my $ast = $parser->parse();
 
 my $machine = Corgi::Machine->new;
-$machine->load_primitives({
-    '+' => sub ($a, $b) { $a + $b }
-});
+$machine->load_primitives($PRIMITIVES);
 
 my $closure = $machine->run($ast);  # Returns a closure
 ```
